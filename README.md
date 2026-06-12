@@ -18,6 +18,83 @@ self-hosted, but it's a general reusable library.
 - **Pluggable identity binding** — a Keybase-style social-proof layer binds a key to real
   accounts (GitHub, email, …) so you can answer "is key X really Alice?".
 
+## How it works
+
+Four core types. The mental model is: **Identity** is *who you are*, **Config** is *how you
+behave on the network*, **Node** is *your live presence* built from those two, and **Message**
+is *what you exchange* once a Node hands you a `Session`.
+
+```text
+Identity ┐
+         ├─► Node::spawn ─► Node ──connect()/incoming()──► Session ──send()/recv()──► Message
+Config   ┘
+```
+
+### `Identity` — who you are
+
+A long-term **ed25519 keypair**. There are no usernames or passwords; your identity *is* this
+key.
+
+- `public_id() -> PeerId` returns the 32-byte public key. This `PeerId` is simultaneously your
+  **address** (others dial it) and what others **verify your signatures against** — that dual
+  role is the point.
+- The same key does two jobs: it authenticates the iroh transport *and* signs attestations
+  (`sign()`), so a peer has exactly one identity, not separate "network" and "signing" keys.
+- Persistence goes through the `KeyStore` trait. `Identity::load_or_generate(&store)` is the
+  usual bootstrap — load the saved key, or mint one and persist it so the node keeps the same
+  identity across restarts. `MemoryKeyStore` and `FileKeyStore` ship in-box; implement
+  `KeyStore` yourself for a keychain/HSM. `Debug` prints only the public id — secret material is
+  never logged.
+
+### `Config` — how the node behaves on the network
+
+A small value type with the two knobs a node needs:
+
+- `relay: Relay` — `PublicN0` (use n0's public relay + discovery, so dialing a bare `PeerId`
+  resolves to an address) or `Disabled` (direct only; supply addresses via `connect_direct`).
+- `max_message_size: usize` — cap on a single inbound message (default 16 MiB). Guards `recv`
+  against a peer exhausting memory on one stream; exceeding it yields `Error::TooLarge`.
+- Constructors are intent-revealing: `Config::server()` / `Config::client()` (today identical to
+  `default()`, kept separate so call sites read clearly and can diverge later), plus
+  builder-style `.with_relay(...)` / `.with_max_message_size(...)`.
+
+### `Node` — your live presence and entry point
+
+The thing you spawn from an Identity + Config. It wraps an `iroh::Endpoint`, produces sessions,
+and is `Clone` (cheap — it shares the endpoint), so you can hand it around.
+
+- `Node::spawn(identity, config)` binds the endpoint and registers the `confide/0` ALPN (the
+  protocol version — peers on a different ALPN won't connect).
+- Two ways to get a `Session`:
+  - **Client side:** `connect(peer_id)` dials by public key (discovery resolves the address), or
+    `connect_direct(peer_id, &addrs)` when you already know where the peer is.
+  - **Server side** (the always-online role): `incoming()` is a `Stream<Item = Session>`, one
+    item per inbound connection. Failed handshakes are logged and skipped, not fatal.
+- `peer_id()` is your own key to share; `direct_addresses()` are your bound sockets;
+  `shutdown()` closes everything.
+
+A key safety property: the `Session` a Node hands you carries the peer's **authenticated** key
+(taken from the QUIC handshake), so `session.peer()` is the key the remote actually proved
+control of — not something you asserted.
+
+### `Message` — what you exchange
+
+The typed payload sent over a `Session`: a `#[non_exhaustive]` enum.
+
+- `Text(String)`, `Image { mime, data }`, `Sound { mime, data, duration }`,
+  `File { name, mime, data }` — covering the text + voice + file use cases, with `data` as
+  `bytes::Bytes`.
+- `Custom { kind, data }` is the extensibility hatch: apps serialize their own type into `data`
+  and dispatch on `kind`, without this library knowing anything about it.
+- `#[non_exhaustive]` means new built-in variants can be added later without breaking your
+  `match` arms (keep a `_ =>` arm).
+- On the wire it's postcard-encoded, and each message travels on its own QUIC uni-stream — so
+  `send`/`recv` (and the `messages()` stream) deal in whole `Message`s, never raw bytes or
+  framing.
+
+In practice: `Identity::load_or_generate` → `Node::spawn(identity, Config::server())` → loop
+over `node.incoming()` → for each `Session`, `recv()` a `Message` and `send()` one back.
+
 ## Quick start
 
 Echo service (the always-online side, e.g. a backend):
